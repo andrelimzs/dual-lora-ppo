@@ -1,0 +1,127 @@
+# SkyPilot task for launching GRPO or Dual-LoRA PPO on 1x RTX PRO 6000 (96GB) or H100 (80GB).
+#
+# Launch flagship Countdown Dual-LoRA PPO:
+#   sky launch sky/train.yaml -c dual-lora-ppo -y --idle-minutes-to-autostop 15 --down \
+#     --env CONFIG=configs/countdown_ppo_muon_adamw_twohot_lenctrl_1iter_bs256.yaml
+#
+# Launch matched GRPO on the same warm cluster:
+#   sky exec dual-lora-ppo sky/train.yaml \
+#     --env CONFIG=configs/countdown_grpo_muon_lenctrl_1iter_beta0035_bs256.yaml
+
+name: dual-lora-ppo-rlvr
+
+resources:
+  infra: runpod
+  accelerators: RTXPRO6000:1
+  disk_size: 80
+
+workdir: .
+
+# Optional: uncomment to mount local W&B login (~/.netrc) or Cloudflare R2 creds (~/.cloudflare).
+# file_mounts:
+#   ~/.netrc: ~/.netrc
+#   ~/.cloudflare: ~/.cloudflare
+
+envs:
+  CONFIG: configs/countdown_ppo_muon_adamw_twohot_lenctrl_1iter_bs256.yaml
+  MAX_STEPS: ""
+  RUN_NAME: ""
+  RESUME_FROM_CHECKPOINT: ""
+  RUN_BASE_EVAL: "1"
+  RUN_SMOKE_TEST: "1"
+  RUN_POST_EVAL: "1"
+  ADAPTER_STORAGE_URI: ""
+  MIN_GPU_POWER_WATTS: ""
+  WANDB_PROJECT: dual-lora-ppo
+  WANDB_API_KEY: ""
+  HF_TOKEN: ""
+
+setup: |
+  set -euo pipefail
+  export HF_HOME=~/sky_workdir/.cache/huggingface
+  export UV_CACHE_DIR=~/sky_workdir/.cache/uv
+  export VLLM_CACHE_ROOT=~/sky_workdir/.cache/vllm
+  mkdir -p "$HF_HOME" "$UV_CACHE_DIR" "$VLLM_CACHE_ROOT"
+
+  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+  VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1 | tr -d '[:space:]')"
+  if [ "${VRAM_MIB}" -lt 75000 ]; then
+    echo "ERROR: GPU has only ${VRAM_MIB} MiB VRAM (< 75000 MiB required). Vast.ai likely assigned a smaller card; tear down and retry." >&2
+    exit 1
+  fi
+
+  if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+  if [ ! -d .venv ]; then
+    uv venv .venv --python 3.11
+  fi
+  source .venv/bin/activate
+  uv pip install -e ".[vllm,dev]"
+  pytest -v tests
+
+run: |
+  set -euo pipefail
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  source .venv/bin/activate
+  export HF_HOME=~/sky_workdir/.cache/huggingface
+  export VLLM_CACHE_ROOT=~/sky_workdir/.cache/vllm
+  export TOKENIZERS_PARALLELISM=false
+
+  chmod 600 ~/.netrc 2>/dev/null || true
+  [ -z "${WANDB_API_KEY}" ] && unset WANDB_API_KEY
+  [ -z "${HF_TOKEN}" ] && unset HF_TOKEN
+  WANDB_FLAG=""
+  if [ -z "${WANDB_API_KEY:-}" ] && ! grep -qE "api\.wandb\.ai|api\.forge\.coreweave\.com" ~/.netrc 2>/dev/null; then
+    WANDB_FLAG="--no-wandb"
+  fi
+
+  read -r EVAL_ENV OUTPUT_DIR RUN_NAME_CFG < <(
+    python3 -c 'import os, sys, yaml; c = yaml.safe_load(open(sys.argv[1], encoding="utf-8")); out = c["output_dir"]; print(c["env"], out, c.get("run_name") or os.path.basename(out))' "${CONFIG}"
+  )
+  EXTRA_TRAIN_ARGS=()
+  if [ -n "${RUN_NAME}" ]; then
+    OUTPUT_DIR="outputs/${RUN_NAME}"
+    EXTRA_TRAIN_ARGS+=(--run-name "${RUN_NAME}" --output-dir "${OUTPUT_DIR}")
+  else
+    RUN_NAME="${RUN_NAME_CFG}"
+  fi
+  if [ -n "${MAX_STEPS}" ]; then
+    EXTRA_TRAIN_ARGS+=(--max-steps "${MAX_STEPS}")
+  fi
+  if [ -n "${RESUME_FROM_CHECKPOINT}" ]; then
+    EXTRA_TRAIN_ARGS+=(--resume-from-checkpoint "${RESUME_FROM_CHECKPOINT}")
+  fi
+  if [ -n "${MIN_GPU_POWER_WATTS}" ]; then
+    EXTRA_TRAIN_ARGS+=(--min-gpu-power-watts "${MIN_GPU_POWER_WATTS}")
+  fi
+
+  if [ "${RUN_SMOKE_TEST}" = "1" ]; then
+    echo "[sky] Running 2-step smoke test (${CONFIG})..."
+    python3 scripts/train.py --config "${CONFIG}" --max-steps 2 --no-wandb --no-upload --output-dir "/tmp/smoke_${RUN_NAME}"
+  fi
+
+  if [ "${RUN_BASE_EVAL}" = "1" ]; then
+    BASE_JSON="outputs/eval_${EVAL_ENV}_base.json"
+    if [ ! -f "${BASE_JSON}" ]; then
+      echo "[sky] Evaluating base model on ${EVAL_ENV}..."
+      python3 scripts/evaluate.py --config "${CONFIG}" --save-json "${BASE_JSON}"
+    fi
+    if [ -n "${ADAPTER_STORAGE_URI}" ] && [ -f "${BASE_JSON}" ]; then
+      python3 -m dual_lora_ppo.storage --uri "${ADAPTER_STORAGE_URI}" --src "${BASE_JSON}" --dest "base/eval_${EVAL_ENV}_base.json" || true
+    fi
+  fi
+
+  echo "[sky] Starting training: ${CONFIG} (run=${RUN_NAME} output=${OUTPUT_DIR})"
+  python3 scripts/train.py --config "${CONFIG}" ${WANDB_FLAG} ${EXTRA_TRAIN_ARGS[@]+"${EXTRA_TRAIN_ARGS[@]}"}
+
+  if [ "${RUN_POST_EVAL}" = "1" ]; then
+    POST_JSON="outputs/eval_${RUN_NAME}.json"
+    echo "[sky] Evaluating trained adapter ${OUTPUT_DIR} on ${EVAL_ENV}..."
+    python3 scripts/evaluate.py --config "${CONFIG}" --adapter "${OUTPUT_DIR}" --save-json "${POST_JSON}"
+    if [ -n "${ADAPTER_STORAGE_URI}" ] && [ -f "${POST_JSON}" ]; then
+      python3 -m dual_lora_ppo.storage --uri "${ADAPTER_STORAGE_URI}" --src "${POST_JSON}" --dest "${RUN_NAME}/eval_${RUN_NAME}.json" || true
+    fi
+  fi

@@ -1,0 +1,68 @@
+# Dual-LoRA PPO quickstart on Countdown (~$5-$10 on 1x H100 / RTX PRO 6000)
+algo: ppo
+env: countdown
+model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+output_dir: outputs/countdown-qwen2.5-7b-ppo
+run_name: countdown-qwen2.5-7b-dual-lora-ppo
+
+env_kwargs:
+  train_size: 20000
+  eval_size: 2048
+  format_reward_weight: 0.1
+  seed: 42
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+training:
+  # 32 rollouts/step = 16 unique prompts x 2 generations
+  per_device_train_batch_size: 8
+  gradient_accumulation_steps: 4
+  num_generations: 2
+  num_iterations: 2
+  max_steps: 250
+  max_completion_length: 1024
+
+  # Actor + Critic optimization
+  learning_rate: 1.0e-5
+  critic_learning_rate: 5.0e-5
+  critic_warmup_steps: 25
+  critic_warmup_min_ev: 0.2
+  critic_warmup_max_steps: 45
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 12
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+
+  # PPO / GAE hyperparameters
+  gamma: 1.0
+  gae_lambda: 1.0
+  vf_coef: 0.5
+  cliprange_value: 0.2
+  epsilon: 0.2
+  beta: 0.02
+  kl_in_reward: false
+  whiten_advantages: true
+
+  # Precision, memory, and vLLM rollouts
+  bf16: true
+  gradient_checkpointing: true
+  attn_implementation: sdpa
+  scoring_batch_size: 4
+  sort_scoring_by_length: true
+  gae_method: scan
+  defer_metric_syncs: true
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.45
+  temperature: 0.9
+  top_p: 1.0
+
+  logging_steps: 5
+  save_steps: 50
+  save_total_limit: 3
+  report_to: wandb
+  seed: 42

@@ -1,0 +1,61 @@
+# Very-large-batch (256 rollouts/step) LoRA GRPO + Muon + LenCtrl + P0/P1 (1 update/rollout, 500 iters) on Countdown
+algo: grpo
+env: countdown
+model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+output_dir: outputs/countdown-qwen2.5-7b-grpo-muon-lenctrl-1iter-bs256
+run_name: countdown-qwen2.5-7b-grpo-muon-lenctrl-1iter-bs256
+
+env_kwargs:
+  train_size: 20000
+  eval_size: 2048
+  format_reward_weight: 0.1
+  seed: 42
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+training:
+  # 256 rollouts/step = 32 unique prompts x 8 generations (P1 no-GC mbs=4, ga=64; 1 update per rollout)
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 64
+  num_generations: 8
+  num_iterations: 1
+  max_steps: 500
+  max_completion_length: 1024
+
+  # Muon on 2D actor LoRA matrices (Moonlight RMS-matched)
+  optimizer_type: muon
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  learning_rate: 5.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 10
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  epsilon: 0.2
+  beta: 0.01
+
+  # DAPO soft overlong penalty (768 -> 1024 ramp, max -0.5; matched to PPO LenCtrl 1iter bs256)
+  overlong_buffer_len: 256
+  overlong_penalty: 0.5
+
+  # Precision, P0+P1 speedups, and vLLM rollouts
+  bf16: true
+  gradient_checkpointing: false
+  attn_implementation: sdpa
+  sort_scoring_by_length: true
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.35
+  vllm_enable_sleep_mode: true
+  temperature: 0.9
+  top_p: 1.0
+
+  logging_steps: 5
+  save_steps: 50
+  save_total_limit: 3
+  report_to: wandb
+  seed: 42

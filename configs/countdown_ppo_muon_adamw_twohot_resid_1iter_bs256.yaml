@@ -1,0 +1,83 @@
+# Very-large-batch (256 rollouts/step) Dual-LoRA PPO: Muon Actor + Residual AdamW Two-Hot Critic (W_0 + sg(dW_actor) + dW_critic) on Countdown
+algo: ppo
+env: countdown
+model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+output_dir: outputs/countdown-qwen2.5-7b-ppo-muon-adamw-twohot-resid-1iter-bs256
+run_name: countdown-qwen2.5-7b-ppo-muon-adamw-twohot-resid-1iter-bs256
+
+env_kwargs:
+  train_size: 20000
+  eval_size: 2048
+  format_reward_weight: 0.1
+  seed: 42
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+training:
+  # 256 rollouts/step = 128 unique prompts x 2 generations (P1 no-GC mbs=4, ga=64; 1 update per rollout)
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 64
+  num_generations: 2
+  num_iterations: 1
+  max_steps: 500
+  max_completion_length: 1024
+
+  # Hybrid optimization: Muon on 2D actor LoRA (5e-5), AdamW on residual critic LoRA (1e-4) + fp32 DistributionalValueHead (2e-4)
+  optimizer_type: muon
+  critic_optimizer_type: adamw
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  learning_rate: 5.0e-5
+  critic_learning_rate: 1.0e-4
+  value_head_learning_rate: 2.0e-4
+  critic_warmup_steps: 15
+  critic_warmup_min_ev: 0.25
+  critic_warmup_max_steps: 35
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 10
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+
+  # Residual two-hot distributional critic (W_0 + sg(dW_actor) + dW_critic; 51 bins on [-1.0, 1.5], zero-init) + length control
+  critic_residual_on_actor: true
+  critic_type: two_hot
+  critic_num_bins: 51
+  critic_v_min: -1.0
+  critic_v_max: 1.5
+  critic_use_symlog: false
+  value_head_init_std: 0.0
+  gamma: 0.999
+  gae_lambda: 1.0
+  vf_coef: 0.5
+  epsilon: 0.2
+  beta: 0.01
+  kl_in_reward: false
+  whiten_advantages: true
+  global_token_normalization: true
+  overlong_buffer_len: 256
+  overlong_penalty: 0.5
+
+  # Precision, P0+P1 speedups, and vLLM rollouts
+  bf16: true
+  gradient_checkpointing: false
+  attn_implementation: sdpa
+  scoring_batch_size: 8
+  sort_scoring_by_length: true
+  gae_method: scan
+  defer_metric_syncs: true
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.35
+  vllm_enable_sleep_mode: true
+  temperature: 0.9
+  top_p: 1.0
+
+  logging_steps: 5
+  save_steps: 50
+  save_total_limit: 3
+  report_to: wandb
+  seed: 42

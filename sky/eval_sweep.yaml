@@ -1,0 +1,74 @@
+# SkyPilot task to evaluate all R2 checkpoints for bs=256 runs via a single vLLM LoRA engine.
+name: dual-lora-ppo-eval-sweep
+
+resources:
+  infra: runpod
+  accelerators: RTXPRO6000:1
+  disk_size: 80
+
+workdir: .
+
+# Uncomment to mount local Cloudflare R2 credentials (~/.cloudflare) or pass R2_* env vars.
+# file_mounts:
+#   ~/.cloudflare: ~/.cloudflare
+
+envs:
+  ADAPTER_STORAGE_URI: "r2://your-bucket"
+  ENV_NAME: "countdown"
+  EVAL_SIZE: "2048"
+  MAX_EVAL_PER_SPLIT: "100"
+  MAX_TOKENS: "1024"
+  SKIP_BASE: "0"
+  SAVE_JSON: "outputs/countdown_bs256_eval_frontier.json"
+  UPLOAD_DEST: "eval_sweeps/countdown_bs256_eval_frontier.json"
+  RUNS: >-
+    countdown-qwen2.5-7b-ppo-muon-adamw-twohot-lenctrl-bs256
+    countdown-qwen2.5-7b-ppo-muon-adamw-lenctrl-bs256
+    countdown-qwen2.5-7b-grpo-muon-lenctrl-bs256
+    countdown-qwen2.5-7b-grpo-muon-bs256
+    countdown-qwen2.5-7b-ppo-muon-adamw-twohot-lenctrl-bs256-500
+    countdown-qwen2.5-7b-grpo-muon-lenctrl-bs256-500
+
+setup: |
+  set -euo pipefail
+  export HF_HOME=~/sky_workdir/.cache/huggingface
+  export UV_CACHE_DIR=~/sky_workdir/.cache/uv
+  export VLLM_CACHE_ROOT=~/sky_workdir/.cache/vllm
+  mkdir -p "$HF_HOME" "$UV_CACHE_DIR" "$VLLM_CACHE_ROOT"
+
+  if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+  if [ ! -d .venv ]; then
+    uv venv .venv --python 3.11
+  fi
+  source .venv/bin/activate
+  uv pip install -e ".[vllm]"
+
+run: |
+  set -euo pipefail
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  source .venv/bin/activate
+  export HF_HOME=~/sky_workdir/.cache/huggingface
+  export VLLM_CACHE_ROOT=~/sky_workdir/.cache/vllm
+  export TOKENIZERS_PARALLELISM=false
+
+  read -r -a RUN_ARRAY <<< "${RUNS}"
+  EXTRA_ARGS=()
+  if [ "${SKIP_BASE}" = "1" ]; then
+    EXTRA_ARGS+=(--skip-base)
+  fi
+  python3 scripts/eval_checkpoint_sweep.py \
+    --storage-uri "${ADAPTER_STORAGE_URI}" \
+    --runs "${RUN_ARRAY[@]}" \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --env "${ENV_NAME}" \
+    --eval-size "${EVAL_SIZE}" \
+    --max-eval-per-split "${MAX_EVAL_PER_SPLIT}" \
+    --seed 42 \
+    --max-tokens "${MAX_TOKENS}" \
+    --save-json "${SAVE_JSON}" \
+    --upload-dest "${UPLOAD_DEST}" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

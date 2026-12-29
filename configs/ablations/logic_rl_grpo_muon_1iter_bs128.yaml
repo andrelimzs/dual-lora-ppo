@@ -1,0 +1,62 @@
+# Large-batch (128 rollouts/step) Muon LoRA GRPO + LenCtrl + P0/P1 (1 update/rollout, 500 iters) on Knights & Knaves
+algo: grpo
+env: knights_and_knaves
+model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+output_dir: outputs/logic-rl-qwen2.5-7b-grpo-muon-1iter-bs128
+run_name: logic-rl-qwen2.5-7b-grpo-muon-1iter-bs128
+
+env_kwargs:
+  train_splits: ["3ppl", "4ppl", "5ppl"]
+  eval_splits: ["2ppl", "3ppl", "4ppl", "5ppl", "6ppl", "7ppl", "8ppl"]
+  max_eval_per_split: 100
+  partial_credit: false
+  format_reward_weight: 0.1
+  seed: 42
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+training:
+  # 128 rollouts/step = 16 unique puzzles x 8 generations (P1 no-GC mbs=4, ga=32; 1 update per rollout)
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 32
+  num_generations: 8
+  num_iterations: 1
+  max_steps: 500
+  max_completion_length: 1536
+
+  optimizer_type: muon
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  learning_rate: 5.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 10
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  epsilon: 0.2
+  beta: 0.01
+
+  # DAPO soft overlong penalty (1152 -> 1536 ramp, max -0.5; matched to logic_rl_ppo_muon_adamw_twohot_1iter_bs128)
+  overlong_buffer_len: 384
+  overlong_penalty: 0.5
+
+  # Precision, P0+P1 speedups, and vLLM rollouts
+  bf16: true
+  gradient_checkpointing: false
+  attn_implementation: sdpa
+  sort_scoring_by_length: true
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.35
+  vllm_enable_sleep_mode: true
+  temperature: 0.9
+  top_p: 1.0
+
+  logging_steps: 5
+  save_steps: 50
+  save_total_limit: 3
+  report_to: wandb
+  seed: 42
